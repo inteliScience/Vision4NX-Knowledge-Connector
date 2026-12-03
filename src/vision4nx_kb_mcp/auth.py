@@ -1,18 +1,21 @@
 """Client-facing authentication for the MCP server.
 
-Three modes (MCP_AUTH_MODE):
+Three modes (MCP_AUTH_MODE; empty = static when tokens are configured, else none):
 
-- ``passthrough`` (default): the client sends its own Vision 4 NX API key
+- ``passthrough``: the client sends its own Vision 4 NX API key
   (``Authorization: Bearer sk-...``) or a session token. The key is checked
   against the instance (GET /api/v1/auths/) and then used for every upstream
   call of that request, so each client only sees the knowledge bases its
   Vision 4 NX user may read, and revoking the key in Vision 4 NX locks it out.
   No service key is needed. This is also what Open WebUI sends for an MCP
   connection with "Session" auth.
-- ``static``: one shared token (MCP_AUTH_TOKEN) for all clients; upstream calls
-  use the service key VISION4NX_API_KEY.
-- ``none``: no client check, upstream calls use the service key. Only for a
-  server reachable from this machine alone.
+- ``static``: fixed bearer tokens, MCP_AUTH_TOKENS (comma-separated, one per
+  customer, as the Vision4NX Platform licence carries them in kbConnector.token)
+  plus the older single MCP_AUTH_TOKEN; compared in constant time, the principal
+  carries the token's index, never the token. Upstream calls use the service
+  key VISION4NX_API_KEY, so every customer sees what that key may read.
+- ``none``: no client check, upstream calls use the service key. The server
+  logs a warning; only for a server nobody else can reach.
 
 /health stays open in every mode.
 """
@@ -120,14 +123,19 @@ async def _check_upstream(token: str) -> dict[str, Any]:
 
 async def verify_request(headers: Headers) -> tuple[dict[str, Any], str | None]:
 	"""The request's principal and its upstream token (None = use the service key)."""
-	mode = settings.mcp_auth_mode
+	mode = settings.auth_mode()
 	if mode == "none":
 		return {"sub": "anonymous", "authenticated": False}, None
 	token = _bearer(headers)
 	if mode == "static":
-		if not hmac.compare_digest(token.encode(), settings.mcp_auth_token.encode()):
+		# compare against every token, so the time does not tell which one matched
+		matched = 0
+		for index, expected in enumerate(settings.static_tokens(), start=1):
+			if hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+				matched = matched or index
+		if not matched:
 			raise AuthError("Invalid bearer token.")
-		return {"sub": "static", "authenticated": True}, None
+		return {"sub": f"token-{matched}", "authenticated": True}, None
 	return await _check_upstream(token), token
 
 
@@ -164,3 +172,13 @@ async def _reject(send: Any, error: AuthError) -> None:
 		headers.append((b"www-authenticate", b'Bearer realm="vision4nx-kb"'))
 	await send({"type": "http.response.start", "status": error.status, "headers": headers})
 	await send({"type": "http.response.body", "body": body})
+
+
+def log_auth_mode() -> None:
+	mode = settings.auth_mode()
+	if mode == "static":
+		log.info("client auth: static, %d bearer token(s) configured", len(settings.static_tokens()))
+	elif mode == "passthrough":
+		log.info("client auth: passthrough, clients send their own Vision 4 NX key")
+	else:
+		log.warning("client auth: none; the server accepts every client with the service key's access")

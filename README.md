@@ -41,11 +41,9 @@ The `VISION4NX_URL` and `VISION4NX_API_KEY` for the Vision 4 NX instance are
 issued on request. Contact the Inteliscience team at **info@inteliscience.net**
 to obtain them.
 
-By default (`MCP_AUTH_MODE=passthrough`) the server does not use the service key
-for tool calls: every client sends its own Vision 4 NX API key as a bearer token
-and sees what that key may read (see [Authentication](#authentication)). The key
-issued to you works for that too. For a purely local setup where clients send no
-key, set `MCP_AUTH_MODE=none` in `.env`; then all clients share the service key.
+Without further settings the server acts with this service key and accepts every
+client, so all clients share the KB permissions granted to it. For a server others
+can reach, turn on client auth (see [Authentication](#authentication)).
 
 If tools return **403** or **404** errors, the access token may be missing
 permissions for a knowledge base — contact Inteliscience to have it adjusted.
@@ -56,13 +54,9 @@ permissions for a knowledge base — contact Inteliscience to have it adjusted.
 cp .env.example .env   # set VISION4NX_URL and VISION4NX_API_KEY (from Inteliscience)
 ```
 
-`VISION4NX_URL` is always required, `VISION4NX_API_KEY` for the modes `static`
-and `none`. The server refuses to start without them, and Compose won't even
-build if `.env` is missing entirely.
-
-**Upgrading an existing setup:** a `.env` without `MCP_AUTH_MODE` now means
-`passthrough`, so clients without a bearer key get 401. Add the header to your
-clients, or set `MCP_AUTH_MODE=none` to keep the old open behaviour.
+Both are required (`VISION4NX_API_KEY` only unless `MCP_AUTH_MODE=passthrough`).
+The server refuses to start without them, and Compose won't even build if `.env`
+is missing entirely.
 
 ### 4. Run
 
@@ -117,19 +111,26 @@ API key as a bearer token.
 
 ### Authentication
 
-By default (`MCP_AUTH_MODE=passthrough`) every request needs
+`MCP_AUTH_MODE` picks one of three modes. `/health` is always open.
+
+- **`passthrough`** (the hosted server): every request needs
 `Authorization: Bearer <key>`, where `<key>` is your own Vision 4 NX API key
 (Vision 4 NX → Settings → Account → API Keys; the admin has to allow API keys
 for your user). The server checks the key against Vision 4 NX and runs each
 tool call with it, so you only see the knowledge bases your Vision 4 NX
 account may read, and a revoked key stops working within
-`MCP_AUTH_CACHE_SECONDS`. `/health` is open. If the Vision 4 NX admin restricts
+`MCP_AUTH_CACHE_SECONDS`. No service key is needed. If the Vision 4 NX admin restricts
 the endpoints API keys may call, allow `/api/v1/auths/`, `/api/v1/knowledge`,
 `/api/v1/retrieval/query/collection` and `/api/v1/files`.
 
-Other modes: `static` (one shared `MCP_AUTH_TOKEN` for all clients, tool calls
-use `VISION4NX_API_KEY`) and `none` (no check, tool calls use
-`VISION4NX_API_KEY`; only for a server that nobody else can reach).
+- **`static`**: every request needs `Authorization: Bearer <token>` with one of
+`MCP_AUTH_TOKENS` (comma-separated, one per customer, as the Vision4NX Platform
+licence carries it in `kbConnector.token`) or the older single `MCP_AUTH_TOKEN`.
+Tool calls use `VISION4NX_API_KEY`, so every customer sees what that key may read.
+- **`none`**: no check, tool calls use `VISION4NX_API_KEY`; the server logs a
+warning. Only for a server that nobody else can reach.
+
+Leaving `MCP_AUTH_MODE` empty means `static` when tokens are configured, else `none`.
 
 **Claude Code:**
 ```bash
@@ -189,11 +190,12 @@ app container (`http://vision4nx:8080`).
 | Var | Default | Purpose |
 |---|---|---|
 | `VISION4NX_URL` | — (required) | Base URL of the Vision 4 NX instance (issued by Inteliscience) |
-| `VISION4NX_API_KEY` | — (required unless passthrough) | Service access token for modes `static` and `none` (issued by Inteliscience — info@inteliscience.net) |
+| `VISION4NX_API_KEY` | — (required unless passthrough) | Service access token, used by modes `static` and `none` (issued by Inteliscience — info@inteliscience.net) |
 | `RETRIEVAL_CANDIDATE_POOL` | `40` | Chunks retrieved per collection before reranking. Sent as the API's `k`; `max_results` is sent as `k_reranker` and bounds what comes back. Only bites on instances with hybrid search + a reranker configured |
 | `MCP_HOST` / `MCP_PORT` | `0.0.0.0` / `8600` | Server bind |
-| `MCP_AUTH_MODE` | `passthrough` | Client auth: `passthrough` (client's own Vision 4 NX key), `static` (shared `MCP_AUTH_TOKEN`), `none` |
-| `MCP_AUTH_TOKEN` | empty | The shared bearer token in `static` mode |
+| `MCP_AUTH_MODE` | empty | Client auth: `passthrough` (client's own Vision 4 NX key), `static` (token list), `none`. Empty = `static` with tokens, else `none` |
+| `MCP_AUTH_TOKENS` | empty | `static`: comma-separated bearer tokens, one per customer |
+| `MCP_AUTH_TOKEN` | empty | Single-token form of the same setting, kept for existing deployments |
 | `MCP_AUTH_CACHE_SECONDS` | `300` | How long a checked passthrough key is trusted before it is checked again |
 | `LOG_LEVEL` | `INFO` | Logging level |
 
