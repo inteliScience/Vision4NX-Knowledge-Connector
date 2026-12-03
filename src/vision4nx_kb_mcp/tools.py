@@ -11,7 +11,7 @@ from .config import settings
 
 
 async def list_knowledge_bases() -> dict[str, Any]:
-	"""List all knowledge bases accessible to the service account.
+	"""List all knowledge bases this connection may read.
 
 	Returns each knowledge base's id, name and description. Use the `id` values
 	with query_knowledge_base and list_knowledge_base_files.

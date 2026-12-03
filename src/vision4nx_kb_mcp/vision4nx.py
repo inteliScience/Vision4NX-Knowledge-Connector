@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from .auth import upstream_token
 from .config import settings
 
 
@@ -19,19 +20,25 @@ _client: httpx.AsyncClient | None = None
 
 
 def get_client() -> httpx.AsyncClient:
+	# one pooled client; the credential is set per request (see _auth_header)
 	global _client
 	if _client is None:
 		_client = httpx.AsyncClient(
 			base_url=settings.vision4nx_url,
-			headers={"Authorization": f"Bearer {settings.vision4nx_api_key}"},
 			timeout=60.0,  # hybrid search + rerank on large KBs can be slow
 		)
 	return _client
 
 
+def _auth_header() -> dict[str, str]:
+	# the calling client's own key in passthrough mode, else the service key
+	token = upstream_token.get() or settings.vision4nx_api_key
+	return {"Authorization": f"Bearer {token}"}
+
+
 async def _request(method: str, path: str, **kwargs: Any) -> Any:
 	try:
-		response = await get_client().request(method, path, **kwargs)
+		response = await get_client().request(method, path, headers=_auth_header(), **kwargs)
 	except httpx.ConnectError as e:
 		raise Vision4NXError(f"Cannot reach Vision 4 NX at {settings.vision4nx_url}: {e}") from e
 	except httpx.TimeoutException as e:
@@ -39,8 +46,9 @@ async def _request(method: str, path: str, **kwargs: Any) -> Any:
 
 	if response.status_code == 401:
 		raise Vision4NXError(
-			"Access token rejected (401). Verify VISION4NX_API_KEY, or request a "
-			"valid token from Inteliscience (info@inteliscience.net)."
+			"Access token rejected (401). Verify the key (your own in passthrough mode, "
+			"else VISION4NX_API_KEY), or request a valid one from Inteliscience "
+			"(info@inteliscience.net)."
 		)
 	if response.status_code == 403:
 		raise Vision4NXError(
