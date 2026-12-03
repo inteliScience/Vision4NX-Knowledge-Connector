@@ -38,7 +38,12 @@ _OPEN_PATHS = {"/health"}
 
 # token -> (expires_at, principal): one key check per client and TTL, not per MCP message
 _cache: dict[str, tuple[float, dict[str, Any]]] = {}
+# token -> (expires_at, error) for rejected keys
+_refused: dict[str, tuple[float, "AuthError"]] = {}
 _CACHE_MAX = 1000
+_REFUSED_SECONDS = 30.0
+
+_client: httpx.AsyncClient | None = None
 
 
 class AuthError(Exception):
@@ -58,28 +63,58 @@ def _bearer(headers: Headers) -> str:
 	return token.strip()
 
 
+def _remember(cache: dict, token: str, until: float, value: Any) -> None:
+	if len(cache) >= _CACHE_MAX:
+		cache.clear()
+	cache[token] = (until, value)
+
+
+def _check_client() -> httpx.AsyncClient:
+	global _client
+	if _client is None:
+		_client = httpx.AsyncClient(base_url=settings.vision4nx_url, timeout=15.0)
+	return _client
+
+
 async def _check_upstream(token: str) -> dict[str, Any]:
 	now = time.monotonic()
 	hit = _cache.get(token)
 	if hit and hit[0] > now:
 		return hit[1]
+	refused = _refused.get(token)
+	if refused and refused[0] > now:
+		# a rejected key is answered from here for a while, so retrying it does not hit the instance
+		raise AuthError(str(refused[1]), refused[1].status)
 	try:
-		async with httpx.AsyncClient(base_url=settings.vision4nx_url, timeout=15.0) as client:
-			response = await client.get("/api/v1/auths/", headers={"Authorization": f"Bearer {token}"})
+		response = await _check_client().get("/api/v1/auths/", headers={"Authorization": f"Bearer {token}"})
 	except httpx.HTTPError as e:
 		raise AuthError(f"Cannot reach Vision 4 NX to check the key: {e}", status=503) from e
 	if response.status_code in (401, 403):
-		raise AuthError(
+		error = AuthError(
 			"Key rejected by Vision 4 NX. Check the key and that API keys are enabled for the "
 			"account; a revoked key has to be replaced."
+			if response.status_code == 401
+			else "Vision 4 NX refused this key for /api/v1/auths/. If API key endpoint restrictions "
+			"are on, the admin has to allow /api/v1/auths/, /api/v1/knowledge, "
+			"/api/v1/retrieval/query/collection and /api/v1/files.",
+			status=401 if response.status_code == 401 else 403,
 		)
+		_remember(_refused, token, now + _REFUSED_SECONDS, error)
+		raise error
 	if response.is_error:
 		raise AuthError(f"Vision 4 NX answered {response.status_code} while checking the key.", status=502)
-	user = response.json()
+	try:
+		user = response.json()
+	except ValueError:
+		user = None
+	if not isinstance(user, dict):
+		raise AuthError(
+			f"{settings.vision4nx_url} did not answer like a Vision 4 NX instance while checking the key; "
+			"check VISION4NX_URL.",
+			status=502,
+		)
 	principal = {"sub": user.get("id"), "email": user.get("email"), "authenticated": True}
-	if len(_cache) >= _CACHE_MAX:
-		_cache.clear()
-	_cache[token] = (now + settings.mcp_auth_cache_seconds, principal)
+	_remember(_cache, token, now + settings.mcp_auth_cache_seconds, principal)
 	return principal
 
 
