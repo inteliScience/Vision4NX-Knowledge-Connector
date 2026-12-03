@@ -1,34 +1,131 @@
 """Client-facing authentication for the MCP server.
 
-verify_request() is the single seam for client authentication. See the
-internal developer notes for the current enforcement status and the options
-for implementing it (static bearer token via MCP_AUTH_TOKEN, JWT/OIDC
-validation, or per-user key passthrough).
+Three modes (MCP_AUTH_MODE):
+
+- ``passthrough`` (default): the client sends its own Vision 4 NX API key
+  (``Authorization: Bearer sk-...``) or a session token. The key is checked
+  against the instance (GET /api/v1/auths/) and then used for every upstream
+  call of that request, so each client only sees the knowledge bases its
+  Vision 4 NX user may read, and revoking the key in Vision 4 NX locks it out.
+  No service key is needed. This is also what Open WebUI sends for an MCP
+  connection with "Session" auth.
+- ``static``: one shared token (MCP_AUTH_TOKEN) for all clients; upstream calls
+  use the service key VISION4NX_API_KEY.
+- ``none``: no client check, upstream calls use the service key. Only for a
+  server reachable from this machine alone.
+
+/health stays open in every mode.
 """
 
+import hmac
+import json
 import logging
+import time
+from contextvars import ContextVar
 from typing import Any
 
+import httpx
 from starlette.datastructures import Headers
+
+from .config import settings
 
 log = logging.getLogger(__name__)
 
+# the upstream token for the request being served; None = the service key
+upstream_token: ContextVar[str | None] = ContextVar("upstream_token", default=None)
 
-async def verify_request(headers: Headers) -> dict[str, Any]:
-	# TODO(auth): validate headers.get("authorization") against settings.mcp_auth_token
-	# or a JWT/OIDC provider and return/raise 401 on failure.
-	return {"sub": "anonymous", "authenticated": False}
+_OPEN_PATHS = {"/health"}
+
+# token -> (expires_at, principal): one key check per client and TTL, not per MCP message
+_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_CACHE_MAX = 1000
+
+
+class AuthError(Exception):
+	def __init__(self, message: str, status: int = 401) -> None:
+		super().__init__(message)
+		self.status = status
+
+
+def _bearer(headers: Headers) -> str:
+	scheme, _, token = (headers.get("authorization") or "").partition(" ")
+	if scheme.lower() != "bearer" or not token.strip():
+		raise AuthError(
+			"Missing bearer token. Send 'Authorization: Bearer <key>' with your Vision 4 NX "
+			"API key (Settings > Account > API Keys), or request one from Inteliscience "
+			"(info@inteliscience.net)."
+		)
+	return token.strip()
+
+
+async def _check_upstream(token: str) -> dict[str, Any]:
+	now = time.monotonic()
+	hit = _cache.get(token)
+	if hit and hit[0] > now:
+		return hit[1]
+	try:
+		async with httpx.AsyncClient(base_url=settings.vision4nx_url, timeout=15.0) as client:
+			response = await client.get("/api/v1/auths/", headers={"Authorization": f"Bearer {token}"})
+	except httpx.HTTPError as e:
+		raise AuthError(f"Cannot reach Vision 4 NX to check the key: {e}", status=503) from e
+	if response.status_code in (401, 403):
+		raise AuthError(
+			"Key rejected by Vision 4 NX. Check the key and that API keys are enabled for the "
+			"account; a revoked key has to be replaced."
+		)
+	if response.is_error:
+		raise AuthError(f"Vision 4 NX answered {response.status_code} while checking the key.", status=502)
+	user = response.json()
+	principal = {"sub": user.get("id"), "email": user.get("email"), "authenticated": True}
+	if len(_cache) >= _CACHE_MAX:
+		_cache.clear()
+	_cache[token] = (now + settings.mcp_auth_cache_seconds, principal)
+	return principal
+
+
+async def verify_request(headers: Headers) -> tuple[dict[str, Any], str | None]:
+	"""The request's principal and its upstream token (None = use the service key)."""
+	mode = settings.mcp_auth_mode
+	if mode == "none":
+		return {"sub": "anonymous", "authenticated": False}, None
+	token = _bearer(headers)
+	if mode == "static":
+		if not hmac.compare_digest(token.encode(), settings.mcp_auth_token.encode()):
+			raise AuthError("Invalid bearer token.")
+		return {"sub": "static", "authenticated": True}, None
+	return await _check_upstream(token), token
 
 
 class ClientAuthMiddleware:
-	"""Pure-ASGI middleware that attaches the request principal to scope state."""
+	"""Pure-ASGI middleware: checks the client, then serves the request with its upstream token."""
 
 	def __init__(self, app: Any) -> None:
 		self.app = app
 
 	async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-		if scope["type"] == "http":
-			principal = await verify_request(Headers(scope=scope))
-			state = scope.setdefault("state", {})
-			state["principal"] = principal
-		await self.app(scope, receive, send)
+		if scope["type"] != "http" or scope.get("path") in _OPEN_PATHS:
+			await self.app(scope, receive, send)
+			return
+		try:
+			principal, token = await verify_request(Headers(scope=scope))
+		except AuthError as e:
+			log.info("auth rejected %s %s: %s", scope.get("method"), scope.get("path"), e)
+			await _reject(send, e)
+			return
+		scope.setdefault("state", {})["principal"] = principal
+		reset = upstream_token.set(token)
+		try:
+			await self.app(scope, receive, send)
+		finally:
+			upstream_token.reset(reset)
+
+
+async def _reject(send: Any, error: AuthError) -> None:
+	body = json.dumps(
+		{"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": str(error)}}
+	).encode()
+	headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+	if error.status == 401:
+		headers.append((b"www-authenticate", b'Bearer realm="vision4nx-kb"'))
+	await send({"type": "http.response.start", "status": error.status, "headers": headers})
+	await send({"type": "http.response.body", "body": body})

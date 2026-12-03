@@ -100,19 +100,37 @@ After editing `.env`, restart to pick it up: `docker compose up -d`
 
 This server speaks **streamable HTTP** at `http://localhost:8600/mcp`. Clients
 that support HTTP/remote MCP connect to that URL directly; stdio-only clients
-need the `mcp-remote` bridge (shown below). No auth token is required — client
-auth is not enforced by this server.
+need the `mcp-remote` bridge (shown below).
+
+**Hosted:** Inteliscience runs this server next to Vision 4 NX at
+`https://vision4nx.inteliscience.net/kb/mcp`. Use that URL instead of
+`http://localhost:8600/mcp` in the examples below, and send your Vision 4 NX
+API key as a bearer token.
+
+### Authentication
+
+By default (`MCP_AUTH_MODE=passthrough`) every request needs
+`Authorization: Bearer <key>`, where `<key>` is your own Vision 4 NX API key
+(Vision 4 NX → Settings → Account → API Keys; the admin has to allow API keys
+for your user). The server checks the key against Vision 4 NX and runs each
+tool call with it, so you only see the knowledge bases your Vision 4 NX
+account may read, and a revoked key stops working within
+`MCP_AUTH_CACHE_SECONDS`. `/health` is open.
+
+Other modes: `static` (one shared `MCP_AUTH_TOKEN` for all clients, tool calls
+use `VISION4NX_API_KEY`) and `none` (no check, tool calls use
+`VISION4NX_API_KEY`; only for a server that nobody else can reach).
 
 **Claude Code:**
 ```bash
-claude mcp add --transport http vision4nx-kb http://localhost:8600/mcp
+claude mcp add --transport http vision4nx-kb http://localhost:8600/mcp   --header "Authorization: Bearer sk-..."
 ```
 
 **Claude Desktop:** two ways, depending on your version.
 
-- *Custom connector (if available):* Settings → Connectors → **Add custom
-  connector**, name it `Vision 4 NX KB`, URL `http://localhost:8600/mcp`, save
-  and enable.
+- *Custom connector:* only with `MCP_AUTH_MODE=none`, because Claude's custom
+  connectors sign in with OAuth and cannot send a fixed bearer key. Use the
+  config file below for a server that checks keys.
 - *Config file (works everywhere, needs Node.js):* the desktop config only
   launches stdio commands, so bridge the HTTP endpoint with `mcp-remote`. Edit
   `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or
@@ -122,7 +140,8 @@ claude mcp add --transport http vision4nx-kb http://localhost:8600/mcp
     "mcpServers": {
       "vision4nx-kb": {
         "command": "npx",
-        "args": ["-y", "mcp-remote", "http://localhost:8600/mcp"]
+        "args": ["-y", "mcp-remote", "http://localhost:8600/mcp",
+                 "--header", "Authorization:Bearer sk-..."]
       }
     }
   }
@@ -130,7 +149,7 @@ claude mcp add --transport http vision4nx-kb http://localhost:8600/mcp
   Then fully quit and reopen Claude Desktop (Cmd+Q / quit from the tray — closing
   the window is not enough).
 
-**Vision 4 NX itself** (use the KB tools from chats): Admin Settings → External Tools → add a tool server of type **MCP** with URL `http://localhost:8600/mcp` (from inside the compose stack: the container-network URL).
+**Vision 4 NX itself** (use the KB tools from chats): Admin Settings → External Tools → add a tool server of type **MCP** with URL `http://localhost:8600/mcp` (from inside the compose stack: `http://kb-mcp:8600/mcp`) and auth **Session**, so each chat searches with the signed-in user's own rights.
 
 **Any other MCP client:** point it at `http://localhost:8600/mcp` with transport
 **Streamable HTTP**. If the client only supports stdio, wrap it the same way
@@ -145,17 +164,26 @@ npx @modelcontextprotocol/inspector
 
 ## Deploying next to the Vision 4 NX stack
 
-Uncomment the `networks` block in `docker-compose.yaml`, verify the network name (`docker network ls`), and point `VISION4NX_URL` at the app container (`http://vision4nx:8080`). Optionally drop the published port and proxy `/mcp` through the existing nginx instead.
+The production setup lives in the `visionChatbot` repo: `docker-compose.prod.yaml`
+builds this repo as service `kb-mcp` (no published port, `VISION4NX_URL=http://vision4nx:8080`,
+`MCP_AUTH_MODE=passthrough`), and nginx serves it at `/kb/` on the Vision 4 NX
+domain. Passthrough needs no service key on the server.
+
+For a local stack instead: uncomment the `networks` block in `docker-compose.yaml`,
+verify the network name (`docker network ls`), and point `VISION4NX_URL` at the
+app container (`http://vision4nx:8080`).
 
 ## Environment variables
 
 | Var | Default | Purpose |
 |---|---|---|
 | `VISION4NX_URL` | — (required) | Base URL of the Vision 4 NX instance (issued by Inteliscience) |
-| `VISION4NX_API_KEY` | — (required) | Service access token (issued by Inteliscience — info@inteliscience.net) |
+| `VISION4NX_API_KEY` | — (required unless passthrough) | Service access token for modes `static` and `none` (issued by Inteliscience — info@inteliscience.net) |
 | `RETRIEVAL_CANDIDATE_POOL` | `40` | Chunks retrieved per collection before reranking. Sent as the API's `k`; `max_results` is sent as `k_reranker` and bounds what comes back. Only bites on instances with hybrid search + a reranker configured |
 | `MCP_HOST` / `MCP_PORT` | `0.0.0.0` / `8600` | Server bind |
-| `MCP_AUTH_TOKEN` | empty | Reserved for future client auth — currently ignored |
+| `MCP_AUTH_MODE` | `passthrough` | Client auth: `passthrough` (client's own Vision 4 NX key), `static` (shared `MCP_AUTH_TOKEN`), `none` |
+| `MCP_AUTH_TOKEN` | empty | The shared bearer token in `static` mode |
+| `MCP_AUTH_CACHE_SECONDS` | `300` | How long a checked passthrough key is trusted before it is checked again |
 | `LOG_LEVEL` | `INFO` | Logging level |
 
 ## Tests
